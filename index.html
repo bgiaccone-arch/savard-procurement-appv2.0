@@ -26,7 +26,7 @@
     LEADERSHIP_THRESHOLD: 400,   // refreshed from the server on load
     SESSION_IDLE_MINUTES: 120,   // auto sign-out after this many minutes of no activity
     TESTING_DELETE: true,        // TEMPORARY (testing): lets Super Admin select & delete ANY requests on All Requests. Set to false to disable before go-live.
-    VERSION: "4.9.18",
+    VERSION: "4.10.0",
   };
 </script>
 
@@ -678,6 +678,13 @@ function parseRows(rows, keys) {
 
 function getRequestItems(reqID) { return _items.filter(i => i.requestID === reqID); }
 function activeRequestItems(reqID) { return getRequestItems(reqID).filter(i => (i.itemStatus||'') !== 'Removed'); }
+// Spend counts once a request is Ordered (money committed) and stays counted at Completed.
+// Use the actual total entered by Purchasing when present, otherwise the estimate.
+function isSpendStatus(s){ return s==='Ordered' || s==='Completed'; }
+function reqSpend(r){ return (r && r.actualTotal && parseFloat(r.actualTotal)>0) ? parseFloat(r.actualTotal) : (parseFloat(r&&r.totalAmount)||0); }
+// Shippable item types that trigger the request-level ship-to address field.
+const SHIP_TO_TYPES = ['Tech','Office Supplies','Miscellaneous'];
+function requestNeedsShipTo(reqID){ return activeRequestItems(reqID).some(i=>SHIP_TO_TYPES.includes(i.itemType)); }
 function getRequestApprovals(reqID) { return _approvals.filter(a => a.requestID === reqID); }
 function getApproverForBranch(branchName) {
   const b = _branches.find(b => b.name === branchName && branchActive(b));
@@ -777,7 +784,7 @@ function renderNav() {
   const badges = {};
   if (CURRENT_USER.role==='Branch Approver') badges['pending-approvals'] = getPendingApprovals().length||0;
   if (CURRENT_USER.role==='Super Admin') badges['pending-approvals'] = getPendingApprovals().length||0;
-  if (CURRENT_USER.role==='Procurement Admin') badges['queue'] = getProcurementQueue().length||0;
+  if (CURRENT_USER.role==='Procurement Admin') badges['queue'] = (getProcurementQueue().length + getOrderedQueue().length)||0;
   if (CURRENT_USER.role==='Leadership') badges['leadership-approvals'] = getLeadershipQueue().length||0;
 
   sections.forEach(s => {
@@ -851,7 +858,7 @@ function renderPage() {
 //  RENDER HELPERS
 // ═══════════════════════════════════════════════════════════
 function statusBadge(s) {
-  const m = {'Open':'b-gray','Pending Approval':'b-warn','Leadership Approval':'b-pur','Ready to Book':'b-info','Completed':'b-ok','Rejected':'b-err','Cancelled':'b-gray'};
+  const m = {'Open':'b-gray','Pending Approval':'b-warn','Leadership Approval':'b-pur','Ready to Book':'b-info','Ordered':'b-navy','Completed':'b-ok','Rejected':'b-err','Cancelled':'b-gray'};
   return `<span class="bdg ${m[s]||'b-gray'}">${s}</span>`;
 }
 function typeIcon(t) {
@@ -920,7 +927,7 @@ function renderRequestTable(reqs, title, showBranchFilter) {
       <select id="rt-status" class="fs" onchange="applyFilters()">
         <option>All Statuses</option>
         <option>Open</option><option>Pending Approval</option><option>Leadership Approval</option>
-        <option>Ready to Book</option><option>Completed</option><option>Rejected</option><option>Cancelled</option>
+        <option>Ready to Book</option><option>Ordered</option><option>Completed</option><option>Rejected</option><option>Cancelled</option>
       </select>
       ${branchFilter}
       ${(showBranchFilter && CURRENT_USER.role==='Super Admin') ? `<button type="button" class="btn btn-outline btn-sm" title="Remove all Cancelled and Rejected requests from the sheet" style="white-space:nowrap" onclick="purgeClosedRequests()"><i class="ti ti-trash"></i> Clean up closed</button>` : ''}
@@ -937,7 +944,7 @@ function renderDashboard() {
   const total = _requests.length;
   const pending = _requests.filter(r=>r.status==='Pending Approval'||r.status==='Open').length;
   const completed = _requests.filter(r=>r.status==='Completed').length;
-  const spend = _requests.filter(r=>r.status==='Completed').reduce((s,r)=>s+(parseFloat(r.totalAmount)||0),0);
+  const spend = _requests.filter(r=>isSpendStatus(r.status)).reduce((s,r)=>s+reqSpend(r),0);
 
   const sorted = [..._requests].sort((a,b) => {
     const da = new Date(a.submittedAt||0), db = new Date(b.submittedAt||0);
@@ -1021,10 +1028,15 @@ function renderPendingApprovals() {
   </div>`;
 }
 
+function getOrderedQueue() { return _requests.filter(r => r.status === 'Ordered'); }
+
 function renderQueue() {
   const q = getProcurementQueue();
-  if (!q.length) return `<div class="empty"><i class="ti ti-stack-2"></i><p>No requests ready to book.</p></div>`;
+  const ordered = getOrderedQueue();
+  if (!q.length && !ordered.length) return `<div class="empty"><i class="ti ti-stack-2"></i><p>Nothing to book or track right now.</p></div>`;
   const canBulk = ['Procurement Admin','Super Admin'].includes(CURRENT_USER.role);
+
+  // ── Section 1: Ready to Book → Mark as Ordered ──
   const rows = q.map(r => {
     const items = activeRequestItems(r.id);
     return `<tr>
@@ -1037,22 +1049,55 @@ function renderQueue() {
       <td style="font-size:12px;color:var(--muted)">${fmtDate(r.submittedAt)}</td>
       <td>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-primary btn-sm" onclick="openBookingPanel('${r.id}')"><i class="ti ti-check"></i> Mark Booked</button>
+          <button class="btn btn-primary btn-sm" onclick="openBookingPanel('${r.id}')"><i class="ti ti-shopping-cart"></i> Mark as Ordered</button>
           <button class="btn btn-outline btn-sm" onclick="openRequestDetail('${r.id}')">Details</button>
         </div>
       </td>
     </tr>`;
   }).join('');
-  return `<div class="tw">
-    <div class="th-row"><span class="tt">Ready to Book</span><span class="bdg b-info">${q.length} requests</span>
+  const readySection = q.length ? `<div class="tw" style="margin-bottom:20px">
+    <div class="th-row"><span class="tt">Ready to Book</span><span class="bdg b-info">${q.length} request${q.length===1?'':'s'}</span>
       ${canBulk?`<div style="margin-left:auto;display:flex;gap:8px">
-        <button class="btn btn-primary btn-sm" title="Book all selected (no confirmation prompt)" onclick="runBulk('book','Mark booked')"><i class="ti ti-checks"></i> Mark Booked (selected)</button>
+        <button class="btn btn-primary btn-sm" title="Order all selected (no confirmation prompt)" onclick="runBulk('book','Mark as ordered')"><i class="ti ti-checks"></i> Mark Ordered (selected)</button>
         <button class="btn btn-outline btn-sm" title="Return all selected to the branch approver" onclick="runBulk('returnToApprover','Return to approver')"><i class="ti ti-arrow-back-up"></i> Return (selected)</button>
       </div>`:''}
     </div>
     <table><thead><tr>${canBulk?`<th style="width:32px;text-align:center"><input type="checkbox" title="Select all" onclick="bulkToggleAll(this)" style="width:auto"></th>`:''}<th>ID</th><th>Branch</th><th>Traveler</th><th>Items</th><th>Total</th><th>Submitted</th><th>Action</th></tr></thead>
     <tbody>${rows}</tbody></table>
-  </div>`;
+  </div>` : '';
+
+  // ── Section 2: Ordered → track + Mark Received ──
+  const oRows = ordered.map(r => {
+    const items = activeRequestItems(r.id);
+    const tracked = items.filter(i=>i.trackingNumber||i.trackingLink).length;
+    const spendShown = (r.actualTotal && parseFloat(r.actualTotal)>0) ? r.actualTotal : r.totalAmount;
+    return `<tr>
+      ${canBulk?`<td onclick="event.stopPropagation()" style="text-align:center"><input type="checkbox" class="bulk-sel-ord" value="${r.id}" style="width:auto"></td>`:''}
+      <td><span style="font-weight:600;color:var(--navy)">${r.id}</span></td>
+      <td><span class="bdg b-navy">${r.branch}</span></td>
+      <td>${r.travelerName}</td>
+      <td>${items.map(i=>`<div class="tc"><i class="ti ${typeIcon(i.itemType)}" aria-hidden="true"></i>${i.detail||i.itemType}</div>`).join('')}</td>
+      <td><span class="amt">${fmtAmt(spendShown)}</span></td>
+      <td style="font-size:12px;color:var(--muted)">${tracked}/${items.length} tracked</td>
+      <td>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-primary btn-sm" onclick="markReceived('${r.id}')"><i class="ti ti-package-import"></i> Mark Received</button>
+          <button class="btn btn-outline btn-sm" onclick="openRequestDetail('${r.id}')">Details</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+  const orderedSection = ordered.length ? `<div class="tw">
+    <div class="th-row"><span class="tt">Ordered — Awaiting Receipt</span><span class="bdg b-navy">${ordered.length} order${ordered.length===1?'':'s'}</span>
+      ${canBulk?`<div style="margin-left:auto;display:flex;gap:8px">
+        <button class="btn btn-primary btn-sm" title="Mark all selected received & complete" onclick="runBulkOrdered('markReceived','Mark received')"><i class="ti ti-checks"></i> Mark Received (selected)</button>
+      </div>`:''}
+    </div>
+    <table><thead><tr>${canBulk?`<th style="width:32px;text-align:center"><input type="checkbox" title="Select all" onclick="bulkToggleAllOrdered(this)" style="width:auto"></th>`:''}<th>ID</th><th>Branch</th><th>Traveler</th><th>Items</th><th>Spent</th><th>Tracking</th><th>Action</th></tr></thead>
+    <tbody>${oRows}</tbody></table>
+  </div>` : '';
+
+  return readySection + orderedSection;
 }
 
 function renderLeadershipApprovals() {
@@ -1139,7 +1184,8 @@ function renderWorkflow() {
     ['Branch Approver rejects', '\u2014', 'Rejected', 'Requestor'],
     ['Leadership approves', '\u2014', 'Ready to Book', 'All Procurement Admins'],
     ['Leadership rejects', '\u2014', 'Rejected', 'Requestor'],
-    ['Procurement marks booked / completes a quote', '\u2014', 'Completed', 'Requestor'],
+    ['Procurement marks as ordered / completes a quote', '\u2014', 'Ordered', 'Requestor'],
+    ['Procurement marks order received', '\u2014', 'Completed', 'Requestor'],
     ['Request cancelled', 'By Purchasing, Leadership, Super Admin, or the submitter', 'Cancelled', 'Requestor'],
     ['Procurement returns to approver', '\u2014', 'Pending Approval', 'Branch Approver and the Requestor'],
     ['New comment posted', 'Commenter ticks who to notify; the author is never emailed', 'No status change', 'The ticked audiences: Requestor, Approver (branch), Purchasing (all Procurement Admins), and/or Leadership'],
@@ -1210,7 +1256,8 @@ function renderApprovalRules() {
             {d:'done',t:'Step 2 — Branch / Dept Approver',m:'Assigned approver reviews and decides'},
             {d:'act',t:'Step 3 — Procurement Admin Review',m:'Checks threshold, sends to Leadership if ≥ $'+CONFIG.LEADERSHIP_THRESHOLD},
             {d:'act',t:'Step 4 — Leadership Approval (if ≥ threshold)',m:'Triggered automatically when total meets threshold'},
-            {d:'pend',t:'Step 5 — Procurement Books',m:'Confirms booking, uploads documents, notifies requestor'},
+            {d:'pend',t:'Step 5 — Procurement Orders',m:'Places the order, records actual cost + tracking, notifies requestor'},
+            {d:'pend',t:'Step 6 — Received & Completed',m:'Marks the order received once it arrives; request is complete'},
           ].map((s,i,arr)=>`<div class="tli">
             <div class="tll">
               <div class="tld ${s.d}"><i class="ti ${s.d==='done'?'ti-check':s.d==='act'?'ti-clock':'ti-point'}" style="font-size:13px"></i></div>
@@ -1251,21 +1298,23 @@ function renderReports() {
   const { scoped, myBranches, reqs, items } = getReportScope();
 
   const byBranch = {};
-  const completedIds = new Set(reqs.filter(r=>r.status==='Completed').map(r=>r.id));
+  const spendById = {}; reqs.forEach(r=>{ spendById[r.id] = r; });
+  const completedIds = new Set(reqs.filter(r=>isSpendStatus(r.status)).map(r=>r.id));
   reqs.forEach(r => {
-    if (r.status !== 'Completed') return;  // only completed requests count as spend
-    byBranch[r.branch] = (byBranch[r.branch]||0) + (parseFloat(r.totalAmount)||0);
+    if (!isSpendStatus(r.status)) return;  // Ordered + Completed count as spend
+    byBranch[r.branch] = (byBranch[r.branch]||0) + reqSpend(r);
   });
   // Make sure every covered branch shows up, even with $0 spend.
   if (scoped) myBranches.forEach(b => { if (byBranch[b]===undefined) byBranch[b]=0; });
   const sorted = Object.entries(byBranch).sort((a,b)=>b[1]-a[1]);
   const max = sorted[0]?.[1]||1;
-  const totalSpend = reqs.filter(r=>r.status==='Completed').reduce((s,r)=>s+(parseFloat(r.totalAmount)||0),0);
+  const totalSpend = reqs.filter(r=>isSpendStatus(r.status)).reduce((s,r)=>s+reqSpend(r),0);
 
   // Spend by item type, split into Travel vs Item Request groups.
+  // Per item: actual amount entered by Purchasing when present, else the estimate.
   const travelTypes = ['Flight','Hotel','Car Rental','Bus'];
   const byType = {};
-  items.forEach(i=>{ if (!completedIds.has(i.requestID)) return; byType[i.itemType] = (byType[i.itemType]||0) + (parseFloat(i.estimatedAmount)||0); });
+  items.forEach(i=>{ if (!completedIds.has(i.requestID)) return; const a=(i.purchaseAmount!==''&&i.purchaseAmount!=null)?i.purchaseAmount:i.estimatedAmount; byType[i.itemType] = (byType[i.itemType]||0) + (parseFloat(a)||0); });
   const travelSpend = travelTypes.reduce((s,t)=>s+(byType[t]||0),0);
   const itemSpend = Object.entries(byType).filter(([t])=>!travelTypes.includes(t)).reduce((s,[,v])=>s+v,0);
   const quoteCount = reqs.filter(r=>isQuote(r)).length;
@@ -1326,7 +1375,7 @@ function renderReports() {
     <div>
       <div class="sh"><h3>Request Status Breakdown</h3></div>
       <div class="tw" style="padding:20px;margin-bottom:16px">
-        ${['Open','Pending Approval','Leadership Approval','Ready to Book','Completed','Rejected','Cancelled'].map(s=>{
+        ${['Open','Pending Approval','Leadership Approval','Ready to Book','Ordered','Completed','Rejected','Cancelled'].map(s=>{
           const count = reqs.filter(r=>r.status===s).length;
           return `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px">
             ${statusBadge(s)}<span style="font-weight:700">${count}</span></div>`;
@@ -1376,23 +1425,23 @@ function exportReportsToExcel() {
       };
     });
 
-    // Sheet 2 — Spend by Branch (only completed requests count as spend)
-    const completedIds = new Set(reqs.filter(r=>r.status==='Completed').map(r=>r.id));
+    // Sheet 2 — Spend by Branch (Ordered + Completed count as spend; actual total when present)
+    const completedIds = new Set(reqs.filter(r=>isSpendStatus(r.status)).map(r=>r.id));
     const byBranch = {};
-    reqs.forEach(r => { if (r.status!=='Completed') return; byBranch[r.branch] = (byBranch[r.branch]||0) + n(r.totalAmount); });
+    reqs.forEach(r => { if (!isSpendStatus(r.status)) return; byBranch[r.branch] = (byBranch[r.branch]||0) + reqSpend(r); });
     if (scoped) myBranches.forEach(b => { if (byBranch[b]===undefined) byBranch[b]=0; });
     const branchRows = Object.entries(byBranch).sort((a,b)=>b[1]-a[1])
       .map(([b,v]) => ({ 'Branch / Dept': b||'Unknown', 'Total Spend': v }));
 
-    // Sheet 3 — Spend by Type (only completed requests)
+    // Sheet 3 — Spend by Type (Ordered + Completed; per-item actual when present)
     const byType = {};
-    items.forEach(i => { if (!completedIds.has(i.requestID)) return; byType[i.itemType] = (byType[i.itemType]||0) + n(i.estimatedAmount); });
+    items.forEach(i => { if (!completedIds.has(i.requestID)) return; const a=(i.purchaseAmount!==''&&i.purchaseAmount!=null)?i.purchaseAmount:i.estimatedAmount; byType[i.itemType] = (byType[i.itemType]||0) + n(a); });
     const typeRows = Object.entries(byType).sort((a,b)=>b[1]-a[1])
       .map(([t,v]) => ({ 'Type': t, 'Total Spend': v }));
 
     // Sheet 4 — Summary
     const travelTypes = ['Flight','Hotel','Car Rental','Bus'];
-    const totalSpend = reqs.filter(r=>r.status==='Completed').reduce((s,r)=>s+n(r.totalAmount),0);
+    const totalSpend = reqs.filter(r=>isSpendStatus(r.status)).reduce((s,r)=>s+reqSpend(r),0);
     const travelSpend = travelTypes.reduce((s,t)=>s+(byType[t]||0),0);
     const itemSpend = Object.entries(byType).filter(([t])=>!travelTypes.includes(t)).reduce((s,[,v])=>s+v,0);
     const summaryRows = [
@@ -1573,10 +1622,22 @@ async function leadershipDecision(reqID, decision) {
 async function markBooked(reqID, confirmationLink, note, paymentMethod) {
   try {
     await api('book', { reqID, confirmationLink, note, paymentMethod });
-    toast('Marked as booked! Confirmation email sent to requestor.', 'ok');
-  } catch (e) { toast('Could not mark booked: ' + e.message, 'err'); return; }
+    toast('Marked as Ordered! Requestor notified.', 'ok');
+  } catch (e) { toast('Could not mark as ordered: ' + e.message, 'err'); return; }
   closePanel();
   await navigate('queue');
+}
+
+async function markReceived(reqID) {
+  const note = prompt('Mark this order as received and complete?\n\nOptionally add a note to the requestor:', '');
+  if (note === null) return; // backed out
+  if (!(await flushPendingComment(reqID))) return;
+  try {
+    await api('markReceived', { reqID, note: note.trim() });
+    toast('Order received and completed! Requestor notified.', 'ok');
+  } catch (e) { toast('Could not mark received: ' + e.message, 'err'); return; }
+  closePanel();
+  await navigate(currentPage);
 }
 
 async function cancelOrder(reqID) {
@@ -1621,6 +1682,17 @@ async function saveBilling(reqID) {
   openRequestDetail(reqID);
 }
 
+async function saveShipTo(reqID) {
+  const el = document.getElementById('bl-shipto');
+  const shipToAddress = el ? el.value : '';
+  try {
+    await api('setShipTo', { reqID, shipToAddress });
+    toast('Ship-to address saved.', 'ok');
+  } catch (e) { toast('Could not save ship-to: ' + e.message, 'err'); return; }
+  await loadAllData();
+  openRequestDetail(reqID);
+}
+
 async function removeItem(itemID, reqID) {
   const reason = prompt('Remove this item from the request?\n\nAdd a reason (the requestor will be notified):', '');
   if (reason === null) return;
@@ -1639,6 +1711,17 @@ async function saveItemTracking(itemID, reqID) {
     await api('setItemTracking', { itemID, trackingNumber: num, trackingLink: link });
     toast('Tracking saved.', 'ok');
   } catch (e) { toast('Could not save tracking: ' + e.message, 'err'); return; }
+  await loadAllData();
+  openRequestDetail(reqID);
+}
+
+async function saveItemAmount(itemID, reqID) {
+  const raw = (document.getElementById('itm-amt-' + itemID) || {}).value;
+  const purchaseAmount = (raw === '' || raw == null) ? '' : raw;
+  try {
+    await api('setItemAmount', { itemID, purchaseAmount });
+    toast('Actual amount saved.', 'ok');
+  } catch (e) { toast('Could not save amount: ' + e.message, 'err'); return; }
   await loadAllData();
   openRequestDetail(reqID);
 }
@@ -1687,6 +1770,21 @@ async function runBulk(action, label) {
   const ids = bulkSelectedIds();
   if (!ids.length) { toast('Select one or more requests first.', 'warn'); return; }
   if (!confirm(`${label} ${ids.length} request${ids.length===1?'':'s'}? Each will send its usual notification.`)) return;
+  try {
+    const res = await api('bulkAction', { reqIDs: ids, action });
+    const failN = (res.failed || []).length;
+    toast(`${res.ok} done${failN ? `, ${failN} skipped` : ''}.`, failN ? 'warn' : 'ok');
+  } catch (e) { toast('Bulk action failed: ' + e.message, 'err'); return; }
+  await navigate(currentPage);
+}
+
+// Ordered-queue bulk (separate checkbox set so it doesn't collide with Ready-to-Book)
+function bulkSelectedOrderedIds() { return [...document.querySelectorAll('.bulk-sel-ord:checked')].map(c => c.value); }
+function bulkToggleAllOrdered(master) { document.querySelectorAll('.bulk-sel-ord').forEach(c => { c.checked = master.checked; }); }
+async function runBulkOrdered(action, label) {
+  const ids = bulkSelectedOrderedIds();
+  if (!ids.length) { toast('Select one or more orders first.', 'warn'); return; }
+  if (!confirm(`${label} ${ids.length} order${ids.length===1?'':'s'}? Each will notify its requestor.`)) return;
   try {
     const res = await api('bulkAction', { reqIDs: ids, action });
     const failN = (res.failed || []).length;
@@ -1770,6 +1868,7 @@ function openRequestDetail(reqID) {
   const canApprove = canApproveRequest(req);
   const canLeadership = CURRENT_USER.role==='Leadership' && req.status==='Leadership Approval';
   const canBook = CURRENT_USER.role==='Procurement Admin' && req.status==='Ready to Book';
+  const canReceive = CURRENT_USER.role==='Procurement Admin' && req.status==='Ordered';
   const canCancel = !['Completed','Cancelled','Rejected'].includes(req.status)
     && (['Super Admin','Procurement Admin','Leadership'].includes(CURRENT_USER.role)
         || (req.submitterEmail||'').toLowerCase() === (CURRENT_USER.email||'').toLowerCase());
@@ -1805,10 +1904,12 @@ function openRequestDetail(reqID) {
     {d:'done',t:'Submitted',m:`${req.submitterName} · ${fmtDate(req.submittedAt)}`},
     {d:req.status==='Pending Approval'||req.status==='Open'?'act':req.status==='Rejected'&&approvals.find(a=>a.step==='Branch Approver'&&a.decision==='Rejected')?'rej':'done',
      t:`Branch Approver — ${req.branch}`,m:req.status==='Pending Approval'?'Awaiting review':req.status==='Open'?'Awaiting submission':'Approved'},
-    {d:req.needsLeadership!=='YES'?'done':req.status==='Leadership Approval'?'act':req.status==='Ready to Book'||req.status==='Completed'?'done':'pend',
+    {d:req.needsLeadership!=='YES'?'done':req.status==='Leadership Approval'?'act':['Ready to Book','Ordered','Completed'].includes(req.status)?'done':'pend',
      t:'Leadership Review',m:req.needsLeadership==='YES'?`Required — total ${fmtAmt(total)} ≥ $${CONFIG.LEADERSHIP_THRESHOLD}`:'Not required'},
-    {d:req.status==='Ready to Book'?'act':req.status==='Completed'?'done':'pend',
-     t:'Procurement Books',m:req.status==='Completed'?'Booked & confirmed':req.status==='Ready to Book'?'In queue':'Awaiting approvals'},
+    {d:req.status==='Ready to Book'?'act':['Ordered','Completed'].includes(req.status)?'done':'pend',
+     t:'Procurement Orders',m:req.status==='Ordered'||req.status==='Completed'?'Ordered':req.status==='Ready to Book'?'In queue':'Awaiting approvals'},
+    {d:req.status==='Ordered'?'act':req.status==='Completed'?'done':'pend',
+     t:'Received & Completed',m:req.status==='Completed'?'Received & completed':req.status==='Ordered'?'Awaiting receipt':'—'},
   ];
 
   const ov = document.getElementById('overlays');
@@ -1842,7 +1943,7 @@ function openRequestDetail(reqID) {
               <i class="ti ${typeIcon(item.itemType)}" style="font-size:18px;color:var(--navy)"></i>
               <span class="itl"${removed?' style="text-decoration:line-through"':''}>${item.itemType}</span>
               ${removed?`<span class="bdg b-gray" style="margin-left:6px">Removed</span>`:''}
-              <span style="margin-left:auto;font-weight:700;font-size:15px${removed?';text-decoration:line-through;color:var(--muted)':''}">${fmtAmt(item.estimatedAmount)}</span>
+              <span style="margin-left:auto;font-weight:700;font-size:15px${removed?';text-decoration:line-through;color:var(--muted)':''}">${fmtAmt(item.estimatedAmount)}${(item.purchaseAmount!==''&&item.purchaseAmount!=null)?` <span style="font-size:12px;color:var(--muted)">est</span> &rarr; <span style="color:var(--ok)">${fmtAmt(item.purchaseAmount)}</span>`:''}</span>
               ${(!removed && canRemoveItems && activeItemCount>1)?`<button class="btn btn-outline btn-sm" style="margin-left:8px" title="Remove this item from the request" onclick="removeItem('${item.id}','${req.id}')"><i class="ti ti-circle-minus"></i> Remove</button>`:''}
             </div>
             <div class="dg">
@@ -1853,6 +1954,10 @@ function openRequestDetail(reqID) {
             </div>
             ${canEditBilling ? `
             <div class="fr" style="margin-top:8px">
+              <div class="fg"><label style="font-size:11px;color:var(--muted)">Actual $ — what Purchasing paid</label><input id="itm-amt-${item.id}" type="number" step="0.01" min="0" value="${(item.purchaseAmount!==''&&item.purchaseAmount!=null)?item.purchaseAmount:''}" placeholder="${(parseFloat(item.estimatedAmount)||0).toFixed(2)} est." style="font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px"/></div>
+              <div class="fg" style="flex:0 0 auto;justify-content:flex-end"><button class="btn btn-outline btn-sm" onclick="saveItemAmount('${item.id}','${req.id}')"><i class="ti ti-currency-dollar"></i> Save $</button></div>
+            </div>
+            <div class="fr" style="margin-top:8px">
               <div class="fg"><label style="font-size:11px;color:var(--muted)">Tracking #</label><input id="trk-num-${item.id}" value="${(item.trackingNumber||'').split('"').join('&quot;')}" placeholder="Carrier tracking number" style="font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px"/></div>
               <div class="fg"><label style="font-size:11px;color:var(--muted)">Tracking Link</label><input id="trk-link-${item.id}" value="${(item.trackingLink||'').split('"').join('&quot;')}" placeholder="https://..." style="font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px"/></div>
               <div class="fg" style="flex:0 0 auto;justify-content:flex-end"><button class="btn btn-outline btn-sm" onclick="saveItemTracking('${item.id}','${req.id}')"><i class="ti ti-device-floppy"></i> Save</button></div>
@@ -1860,10 +1965,30 @@ function openRequestDetail(reqID) {
             : ((item.trackingNumber||item.trackingLink)?`<div class="dg"><div><div class="dl">Tracking</div><div class="dv">${item.trackingLink?`<a class="dl-link" href="${item.trackingLink}" target="_blank"><i class="ti ti-truck-delivery" style="font-size:12px"></i>${(item.trackingNumber||'Track').split('<').join('&lt;')}</a>`:(item.trackingNumber||'—').split('<').join('&lt;')}</div></div></div>`:'')}
           </div>`;}).join('')}
           <div style="display:flex;justify-content:space-between;padding:10px 0;border-top:2px solid var(--border)">
-            <span style="font-weight:700">Total</span>
+            <span style="font-weight:700">Estimated Total</span>
             <span class="amt${over?' over':''}" style="font-size:16px">${fmtAmt(total)}</span>
           </div>
+          ${(() => {
+            const actual = activeRequestItems(req.id).reduce((s,i)=> s + (parseFloat((i.purchaseAmount!==''&&i.purchaseAmount!=null)?i.purchaseAmount:i.estimatedAmount)||0), 0);
+            const anyActual = activeRequestItems(req.id).some(i=>i.purchaseAmount!==''&&i.purchaseAmount!=null);
+            return anyActual ? `<div style="display:flex;justify-content:space-between;padding:6px 0 10px">
+              <span style="font-weight:700;color:var(--ok)">Actual Total <span style="font-weight:400;font-size:12px;color:var(--muted)">(what Purchasing paid)</span></span>
+              <span style="font-size:16px;font-weight:700;color:var(--ok)">${fmtAmt(actual)}</span>
+            </div>` : '';
+          })()}
         </div>
+
+        ${requestNeedsShipTo(req.id) ? `
+        <div class="fs-sec">
+          <div class="fs-title">Shipping</div>
+          ${canEditBilling ? `
+          <div class="fg">
+            <label style="font-size:11px;color:var(--muted)">Ship-to Address <span style="color:var(--muted)">(for Tech / Office Supply / Misc items)</span></label>
+            <textarea id="bl-shipto" placeholder="Name, street, city, state, ZIP..." style="resize:vertical;min-height:54px;font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">${(req.shipToAddress||'').split('<').join('&lt;')}</textarea>
+            <div style="margin-top:8px;text-align:right"><button class="btn btn-primary btn-sm" onclick="saveShipTo('${req.id}')"><i class="ti ti-device-floppy"></i> Save Ship-to</button></div>
+          </div>`
+          : `<div class="dg"><div><div class="dl">Ship-to Address</div><div class="dv" style="white-space:pre-wrap">${(req.shipToAddress||'—').split('<').join('&lt;')}</div></div></div>`}
+        </div>` : ''}
 
         <div class="fs-sec">
           <div class="fs-title">Billing</div>
@@ -1875,7 +2000,7 @@ function openRequestDetail(reqID) {
             <div><div class="dl">Customer Name</div><div class="dv"><input id="bl-custname" value="${(req.customerName||'').split('"').join('&quot;')}" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px"/></div></div>
             <div><div class="dl">Customer PO</div><div class="dv"><input id="bl-custpo" value="${(req.customerPO||'').split('"').join('&quot;')}" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px"/></div></div>
             <div><div class="dl">EE Deduction</div><div class="dv"><select id="bl-eeded" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px">${['NO','YES'].map(o=>`<option${(eeOn?'YES':'NO')===o?' selected':''}>${o}</option>`).join('')}</select></div></div>
-            <div><div class="dl">Deduction Type</div><div class="dv"><select id="bl-dedtype" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px">${['Housing - Hotel','Transportation Deduction','Travel Expense 1','Miscellaneous 1- NonTaxab','Advance'].map(o=>`<option${eeType===o?' selected':''}>${o}</option>`).join('')}</select></div></div>
+            <div><div class="dl">Deduction Type</div><div class="dv"><select id="bl-dedtype" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px">${['Housing - Hotel','Transportation Deduction','Travel Expense 1','Miscellaneous 1- NonTaxab','Advance','Equipment Deduction'].map(o=>`<option${eeType===o?' selected':''}>${o}</option>`).join('')}</select></div></div>
             <div><div class="dl">Frequency</div><div class="dv"><select id="bl-freq" style="width:100%;font-size:13px;padding:5px 7px;border:1px solid var(--border);border-radius:6px">${['One Time','Daily','Weekly','Monthly'].map(o=>`<option${eeFreq===o?' selected':''}>${o}</option>`).join('')}</select></div></div>
           </div>
           <div style="margin-top:12px;text-align:right"><button class="btn btn-primary btn-sm" onclick="saveBilling('${req.id}')"><i class="ti ti-device-floppy"></i> Save Billing</button></div>
@@ -1962,7 +2087,9 @@ function openRequestDetail(reqID) {
         <button class="btn btn-ok" onclick="leadershipDecision('${req.id}','approve')"><i class="ti ti-check"></i> Approve</button>`;
         } else if (canBook) {
           primary = `<input id="conf-link" placeholder="Confirmation # or Google Drive link..." style="flex:1;border:1px solid var(--border);border-radius:7px;padding:8px 12px;font-size:13px;outline:none"/>
-        <button class="btn btn-primary" onclick="markBooked('${req.id}',document.getElementById('conf-link').value,'')"><i class="ti ti-check"></i> Mark Booked & Notify</button>`;
+        <button class="btn btn-primary" onclick="markBooked('${req.id}',document.getElementById('conf-link').value,'')"><i class="ti ti-shopping-cart"></i> Mark as Ordered</button>`;
+        } else if (canReceive) {
+          primary = `<button class="btn btn-primary" onclick="markReceived('${req.id}')"><i class="ti ti-package-import"></i> Mark Received & Complete</button>`;
         } else {
           primary = `<button class="btn btn-outline" onclick="closePanel()">Close</button>`;
         }
@@ -1970,7 +2097,7 @@ function openRequestDetail(reqID) {
         if (canReturn) secondary += `<button class="btn btn-outline" onclick="returnToApprover('${req.id}')"><i class="ti ti-arrow-back-up"></i> Return to Approver</button>`;
         if (canCancel) secondary += `<button class="btn btn-outline" onclick="cancelOrder('${req.id}')"><i class="ti ti-ban"></i> Cancel Order</button>`;
         if (canDelete) secondary += `<button class="btn btn-err" onclick="deleteOrder('${req.id}')"><i class="ti ti-trash"></i> Delete from Sheet</button>`;
-        const spacer = (secondary && (canApprove || canBook)) ? '' : (secondary ? '<div style="flex:1"></div>' : '');
+        const spacer = (secondary && (canApprove || canBook || canReceive)) ? '' : (secondary ? '<div style="flex:1"></div>' : '');
         return `<div class="pf">${secondary}${spacer}${primary}</div>`;
       })()}
     </div>
@@ -2055,7 +2182,7 @@ function openNewRequest() {
             <div class="fg"><label>Employee Deduction?</label>
               <select id="nf-eeded" onchange="toggleEEDed()"><option>NO</option><option>YES</option></select></div>
             <div class="fg" id="ded-type-grp" style="display:none"><label>Deduction Type</label>
-              <select id="nf-dedtype"><option>Housing - Hotel</option><option>Transportation Deduction</option><option>Travel Expense 1</option><option>Miscellaneous 1- NonTaxab</option><option>Advance</option></select></div>
+              <select id="nf-dedtype"><option>Housing - Hotel</option><option>Transportation Deduction</option><option>Travel Expense 1</option><option>Miscellaneous 1- NonTaxab</option><option>Advance</option><option>Equipment Deduction</option></select></div>
           </div>
           <div class="fr" id="ded-freq-row" style="display:none">
             <div class="fg"><label>Recurring?</label><select id="nf-recurring"><option>NO</option><option>YES</option></select></div>
@@ -2172,6 +2299,7 @@ function onItemTypeChange(sel) {
   const icon = block.querySelector('.fs-title i');
   if (icon) icon.className = 'ti ' + typeIcon(t);
   refreshAmountLabels();
+  syncShipToField();
 }
 function addItemBlock() {
   const cont = document.getElementById('nf-items');
@@ -2181,12 +2309,14 @@ function addItemBlock() {
   cont.insertAdjacentHTML('beforeend', itemBlockHtml(cont.querySelectorAll('.item-block').length, def, cat));
   renumberItemBlocks();
   refreshAmountLabels();
+  syncShipToField();
 }
 function removeItemBlock(btn) {
   const cont = document.getElementById('nf-items');
   if (cont.querySelectorAll('.item-block').length <= 1) { toast('A request needs at least one item.','warn'); return; }
   btn.closest('.item-block').remove();
   renumberItemBlocks();
+  syncShipToField();
 }
 function renumberItemBlocks() {
   const blocks = document.querySelectorAll('#nf-items .item-block');
@@ -2229,8 +2359,25 @@ function renderRequestFields() {
         <button type="button" class="aib" onclick="addItemBlock()"><i class="ti ti-plus"></i> Add another item</button>
       </div>
       <div id="nf-items">${itemBlockHtml(0, type, category)}</div>
+    </div>
+    <div class="fs-sec" id="nf-shipto-sec" style="display:none">
+      <div class="fs-title">Shipping</div>
+      <div class="fr full">
+        <div class="fg"><label>Ship-to Address <span class="req">*</span></label>
+          <textarea id="nf-shipto" placeholder="Name, street, city, state, ZIP — where should this be delivered?"></textarea>
+          <span class="hint">Required for Tech, Office Supply, and Miscellaneous item requests.</span></div>
+      </div>
     </div>`;
   refreshAmountLabels();
+  syncShipToField();
+}
+
+// Show the ship-to field only when the request contains a shippable item type.
+function syncShipToField() {
+  const sec = document.getElementById('nf-shipto-sec');
+  if (!sec) return;
+  const types = [...document.querySelectorAll('#nf-items .item-type')].map(s=>s.value);
+  sec.style.display = types.some(t=>SHIP_TO_TYPES.includes(t)) ? '' : 'none';
 }
 
 // Type changed — rebuild the dynamic fields entirely.
@@ -2292,6 +2439,11 @@ async function collectAndSubmit() {
     };
   });
 
+  // Ship-to is required when the request contains a Tech / Office Supply / Misc item.
+  const needsShip = items.some(i => SHIP_TO_TYPES.includes(i.type));
+  const shipToAddress = gv('nf-shipto');
+  if (needsShip && !shipToAddress.trim()) { toast('A ship-to address is required for Tech, Office Supply, and Miscellaneous items.','err'); return; }
+
   // Upload attachment (if any) through the backend before writing the request.
   let attachmentLink = '';
   const fileInput = document.getElementById('nf-file');
@@ -2330,6 +2482,7 @@ async function collectAndSubmit() {
     comments: gv('nf-comments'),
     link: gv('nf-link'),
     attachmentLink,
+    shipToAddress: needsShip ? shipToAddress : '',
     items,
   });
   hideLoading();
@@ -2360,7 +2513,7 @@ function openBookingPanel(reqID) {
   ov.innerHTML = `
   <div class="po" onclick="if(event.target===this)closePanel()">
     <div class="panel" style="max-width:440px">
-      <div class="ph"><i class="ti ti-check" style="font-size:20px;color:var(--ok)"></i><h2>${isQuote(req)?'Complete Quote Request':'Mark Request Booked'}</h2>
+      <div class="ph"><i class="ti ti-shopping-cart" style="font-size:20px;color:var(--ok)"></i><h2>${isQuote(req)?'Complete Quote Request':'Mark Request Ordered'}</h2>
         <button class="pc" onclick="closePanel()"><i class="ti ti-x" style="font-size:18px"></i></button></div>
       <div class="pb">
         <div class="dg" style="margin-bottom:20px">
@@ -2392,13 +2545,13 @@ function openBookingPanel(reqID) {
         </div>
         <div class="infobox info">
           <i class="ti ti-mail" style="font-size:16px;flex-shrink:0"></i>
-          <div>A confirmation email will be sent to <strong>${req.submitterEmail}</strong> with the booking details and your confirmation link.</div>
+          <div>An email will be sent to <strong>${req.submitterEmail}</strong> letting them know the request has been ordered. You'll mark it received once it arrives.</div>
         </div>
       </div>
       <div class="pf">
         <button class="btn btn-outline" onclick="closePanel()">Cancel</button>
         <button class="btn btn-primary" onclick="markBooked('${req.id}',document.getElementById('book-conf').value,document.getElementById('book-note').value,document.getElementById('book-payment').value)">
-          <i class="ti ti-send"></i> Confirm Booking & Notify
+          <i class="ti ti-shopping-cart"></i> Confirm Order & Notify
         </button>
       </div>
     </div>
