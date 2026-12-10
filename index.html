@@ -26,7 +26,7 @@
     LEADERSHIP_THRESHOLD: 400,   // refreshed from the server on load
     SESSION_IDLE_MINUTES: 120,   // auto sign-out after this many minutes of no activity
     TESTING_DELETE: true,        // TEMPORARY (testing): lets Super Admin select & delete ANY requests on All Requests. Set to false to disable before go-live.
-    VERSION: "4.10.0",
+    VERSION: "4.11.0",
   };
 </script>
 
@@ -685,6 +685,10 @@ function reqSpend(r){ return (r && r.actualTotal && parseFloat(r.actualTotal)>0)
 // Shippable item types that trigger the request-level ship-to address field.
 const SHIP_TO_TYPES = ['Tech','Office Supplies','Miscellaneous'];
 function requestNeedsShipTo(reqID){ return activeRequestItems(reqID).some(i=>SHIP_TO_TYPES.includes(i.itemType)); }
+// Reorder is offered only on a completed request whose items are all item-requests
+// (not travel) — those are the frequently-reordered consumables.
+function isItemOnlyRequest(reqID){ const its=activeRequestItems(reqID); return its.length>0 && its.every(i=>ITEM_REQUEST_TYPES.includes(i.itemType)); }
+function canReorder(r){ return !!r && r.status==='Completed' && isItemOnlyRequest(r.id); }
 function getRequestApprovals(reqID) { return _approvals.filter(a => a.requestID === reqID); }
 function getApproverForBranch(branchName) {
   const b = _branches.find(b => b.name === branchName && branchActive(b));
@@ -838,7 +842,7 @@ function renderPage() {
   const c = document.getElementById('main-content');
   switch(currentPage) {
     case 'dashboard': c.innerHTML = renderDashboard(); break;
-    case 'my-requests': c.innerHTML = renderRequestTable(getMyRequests(), 'My Requests'); break;
+    case 'my-requests': c.innerHTML = renderRequestTable(getMyRequests(), 'My Requests', false, true); break;
     case 'pending-approvals': c.innerHTML = renderPendingApprovals(); break;
     case 'all-requests': c.innerHTML = renderRequestTable(_requests, pageTitle('all-requests'), true); break;
     case 'pending-queue': c.innerHTML = renderRequestTable(_requests.filter(r=>r.status==='Pending Approval'), pageTitle('pending-queue'), false); break;
@@ -878,7 +882,7 @@ function fmtDate(d) {
   return isNaN(dt)?d:dt.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
 }
 
-function renderRequestTable(reqs, title, showBranchFilter) {
+function renderRequestTable(reqs, title, showBranchFilter, allowReorder) {
   if (!reqs.length) return `<div class="empty"><i class="ti ti-files"></i><p>No requests found.</p></div>`;
   // TEMPORARY (testing): Super Admin multi-select delete on All Requests, controlled by CONFIG.TESTING_DELETE.
   const bulkDelete = !!CONFIG.TESTING_DELETE && showBranchFilter && CURRENT_USER.role === 'Super Admin';
@@ -900,6 +904,7 @@ function renderRequestTable(reqs, title, showBranchFilter) {
       <td><span class="amt${over?' over':''}">${fmtAmt(total)}</span>${over?` <span class="pf-flag"><i class="ti ti-alert-triangle" style="font-size:11px"></i></span>`:''}</td>
       <td>${statusBadge(r.status)}</td>
       <td style="font-size:12px;color:var(--muted)">${fmtDate(r.submittedAt)}</td>
+      ${allowReorder?`<td style="text-align:right" onclick="event.stopPropagation()">${canReorder(r)?`<button class="btn btn-outline btn-sm" title="Start a new request from this one" onclick="reorderRequest('${r.id}')"><i class="ti ti-repeat"></i> Reorder</button>`:''}</td>`:''}
     </tr>`;
   }).join('');
 
@@ -934,7 +939,7 @@ function renderRequestTable(reqs, title, showBranchFilter) {
       ${bulkDelete ? `<button type="button" class="btn btn-err btn-sm" title="TESTING ONLY: permanently delete the selected requests (any status)" style="white-space:nowrap" onclick="deleteSelectedRequests()"><i class="ti ti-trash-x"></i> Delete Selected</button>` : ''}
     </div>
     <table id="req-table">
-      <thead><tr>${bulkDelete?`<th style="width:32px;text-align:center"><input type="checkbox" title="Select all" onclick="toggleSelectAllRequests(this)" style="width:auto"/></th>`:''}<th>ID</th><th>Submitted By</th><th>Branch</th><th>Types</th><th>Total</th><th>Status</th><th>Date</th></tr></thead>
+      <thead><tr>${bulkDelete?`<th style="width:32px;text-align:center"><input type="checkbox" title="Select all" onclick="toggleSelectAllRequests(this)" style="width:auto"/></th>`:''}<th>ID</th><th>Submitted By</th><th>Branch</th><th>Types</th><th>Total</th><th>Status</th><th>Date</th>${allowReorder?`<th style="text-align:right">Reorder</th>`:''}</tr></thead>
       <tbody>${rows}</tbody>
     </table>
   </div>`;
@@ -2094,6 +2099,7 @@ function openRequestDetail(reqID) {
           primary = `<button class="btn btn-outline" onclick="closePanel()">Close</button>`;
         }
         let secondary = '';
+        if (canReorder(req)) secondary += `<button class="btn btn-outline" onclick="closePanel();reorderRequest('${req.id}')"><i class="ti ti-repeat"></i> Reorder</button>`;
         if (canReturn) secondary += `<button class="btn btn-outline" onclick="returnToApprover('${req.id}')"><i class="ti ti-arrow-back-up"></i> Return to Approver</button>`;
         if (canCancel) secondary += `<button class="btn btn-outline" onclick="cancelOrder('${req.id}')"><i class="ti ti-ban"></i> Cancel Order</button>`;
         if (canDelete) secondary += `<button class="btn btn-err" onclick="deleteOrder('${req.id}')"><i class="ti ti-trash"></i> Delete from Sheet</button>`;
@@ -2212,6 +2218,60 @@ function openNewRequest() {
   </div>`;
   renderRequestFields();   // build fields for the default type
   onKindChange();          // set hint + billing visibility for default kind
+}
+
+// Reorder: open a fresh New Request pre-filled from a completed item-request,
+// so the user reviews and submits it through the normal workflow. Nothing is
+// sent until they click Submit. Actuals, tracking, billing, attachments and
+// comments all start clean.
+function reorderRequest(reqID) {
+  const src = _requests.find(r => r.id === reqID);
+  if (!src) { toast('Could not find that request.', 'err'); return; }
+  const items = activeRequestItems(reqID).filter(i => ITEM_REQUEST_TYPES.includes(i.itemType));
+  if (!items.length) { toast('Nothing to reorder on this request.', 'warn'); return; }
+
+  openNewRequest();
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = (v == null ? '' : v); };
+
+  // Set the request type to the first item's type and build its fields.
+  const typeSel = document.getElementById('nf-type');
+  if (typeSel) typeSel.value = items[0].itemType;
+  onTypeChange();
+
+  // Branch — only if it's an option this user is allowed to pick.
+  const brSel = document.getElementById('nf-branch');
+  if (brSel && src.branch) { const opt = [...brSel.options].find(o => o.value === src.branch); if (opt) brSel.value = src.branch; }
+
+  // Recipient carries over.
+  setVal('nf-travname', src.travelerName);
+  setVal('nf-travid', src.travelerID);
+
+  // One item block per source item, pre-filled.
+  const cont = document.getElementById('nf-items');
+  items.forEach((it, idx) => {
+    if (idx > 0) addItemBlock();
+    const block = cont.querySelectorAll('.item-block')[idx];
+    if (!block) return;
+    const tsel = block.querySelector('.item-type');
+    if (tsel) { tsel.value = it.itemType; onItemTypeChange(tsel); }
+    // Detail may carry a "Qty N — " prefix from the original submit; split it back out.
+    let detail = it.detail || '', qty = '';
+    const m = detail.match(/^Qty\s+(\d+)\s+—\s+([\s\S]*)$/);
+    if (m) { qty = m[1]; detail = m[2]; }
+    const dEl = block.querySelector('.item-detail'); if (dEl) dEl.value = detail;
+    const qEl = block.querySelector('.item-qty'); if (qEl && qty) qEl.value = qty;
+    const vEl = block.querySelector('.item-vendor'); if (vEl) vEl.value = it.preferredVendor || '';
+    const aEl = block.querySelector('.item-amount'); if (aEl && it.estimatedAmount !== '' && it.estimatedAmount != null) aEl.value = it.estimatedAmount;
+  });
+  refreshAmountLabels();
+  syncShipToField();
+
+  // Ship-to carries over (the field now exists and is visible if any item needs it).
+  setVal('nf-shipto', src.shipToAddress);
+  // Leave a breadcrumb for the approval chain.
+  setVal('nf-comments', `Reorder of ${reqID}${src.travelerName ? ` for ${src.travelerName}` : ''}.`);
+
+  toast('Reorder started — review the details and submit.', 'ok');
 }
 
 // Item categories that use the generic (non-travel) field set.
